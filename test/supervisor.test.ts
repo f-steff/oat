@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { defaultConfig } from "../src/config.js";
 import { Registry } from "../src/registry.js";
 import { BackendSupervisor } from "../src/supervisor.js";
-import type { Backend } from "../src/types.js";
+import type { Backend, BackendKind } from "../src/types.js";
 
 // Build a supervisor with fully faked spawn/probe/time so tests are deterministic.
 function makeDeps(opts: { healthy?: boolean } = {}) {
@@ -294,4 +294,35 @@ test("ensureAnchor reaps a stale anchor in our directory, then spawns one", asyn
   assert.ok(anchor);
   assert.deepEqual(killedPids, [4242]); // the stale anchor was reaped
   assert.equal(spawns.length, 1); // and exactly one fresh anchor started
+});
+
+// A pending generation probe must not block construction; ensure() waits for it lazily.
+test("supervisor accepts a pending generation resolution", async () => {
+  let resolveKind!: (kind: BackendKind) => void;
+  const pendingKind = new Promise<BackendKind>((resolve) => {
+    resolveKind = resolve;
+  });
+  const registry = new Registry();
+  const spawns: number[] = [];
+  const supervisor = new BackendSupervisor({
+    config: defaultConfig({ port: 0, stateDir: os.tmpdir(), backendVersion: "auto" }),
+    registry,
+    kind: pendingKind,
+    spawnBackend: (port) => {
+      spawns.push(port);
+      return { pid: 700, kill: () => {} };
+    },
+    probeHealth: async () => true,
+    findFreePort: async () => 6100,
+    now: () => Date.now(),
+    healthTimeoutMs: 200,
+  });
+
+  // Construction returned synchronously; ensure() waits for the kind promise.
+  const pending = supervisor.ensure("/p/slow");
+  resolveKind("v1");
+  const backend = await pending;
+  assert.equal(backend?.kind, "v1");
+  assert.equal(spawns.length, 1);
+  assert.equal(registry.managedPorts().length, 1);
 });

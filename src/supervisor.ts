@@ -10,9 +10,10 @@ import {
   killProcess,
   launchTerminal,
   resolveOpencodeExecutable,
+  resolveOpencodeExecutableAsync,
   type LaunchSpec,
 } from "./launcher.js";
-import { resolveGeneration } from "./generation.js";
+import { resolveGenerationAsync } from "./generation.js";
 import { basicAuth } from "./discovery/discover.js";
 import type { Registry } from "./registry.js";
 import { isProcessAlive } from "./state.js";
@@ -33,6 +34,8 @@ export interface SupervisorOptions {
   config: OatConfig;
   /** Registry that managed backends are added to / removed from. */
   registry: Registry;
+  /** Pre-resolved (or pending) backend generation; skips startup detection when provided. */
+  kind?: BackendKind | Promise<BackendKind>;
   /** Override the backend spawner (tests). */
   spawnBackend?: (port: number, directory: string) => SpawnedBackend;
   /** Override the health probe (tests). */
@@ -105,8 +108,10 @@ async function probeHealth(port: number, kind: BackendKind = "v1", password?: st
 export class BackendSupervisor {
   private readonly config: OatConfig;
   private readonly registry: Registry;
-  /** Which opencode generation this supervisor starts (auto-detected or forced). */
-  private readonly kind: BackendKind;
+  /** Which opencode generation this supervisor starts (resolved asynchronously). */
+  private readonly kindPromise: Promise<BackendKind>;
+  /** Cached value of `kindPromise` once awaited. */
+  private resolvedKind: BackendKind | null = null;
   private readonly spawnBackend: (port: number, directory: string) => SpawnedBackend;
   private readonly probe: (port: number) => Promise<boolean>;
   private readonly findPort: () => Promise<number>;
@@ -148,11 +153,15 @@ export class BackendSupervisor {
   /** Build a supervisor, defaulting to real process/net/fetch implementations. */
   constructor(options: SupervisorOptions) {
     this.config = options.config;
-    // Detect the installed generation once ("auto" asks the binary; v1/v2 force it).
-    this.kind = resolveGeneration(
-      this.config.backendVersion,
-      resolveOpencodeExecutable(this.config.opencodeBin).command,
-    );
+    // Reuse the daemon's pending resolution when provided; otherwise detect the
+    // installed generation once ("auto" asks the binary; v1/v2 force it) without
+    // blocking construction or daemon startup.
+    this.kindPromise =
+      options.kind !== undefined
+        ? Promise.resolve(options.kind)
+        : resolveOpencodeExecutableAsync(this.config.opencodeBin).then(({ command }) =>
+            resolveGenerationAsync(this.config.backendVersion, command),
+          );
     this.registry = options.registry;
     this.now = options.now ?? Date.now;
     this.killPid = options.kill ?? killProcess;
@@ -160,7 +169,10 @@ export class BackendSupervisor {
     this.healthTimeoutMs = options.healthTimeoutMs ?? 30_000;
     this.probe =
       options.probeHealth ??
-      ((port) => probeHealth(port, this.kind, this.kind === "v2" ? this.config.v2Password : undefined));
+      (async (port) => {
+        const kind = await this.getKind();
+        return probeHealth(port, kind, kind === "v2" ? this.config.v2Password : undefined);
+      });
     this.findPort = options.findFreePort ?? freePort;
     this.useTerminal = options.launchTerminal ?? false;
     this.refresh = options.refresh;
@@ -177,8 +189,16 @@ export class BackendSupervisor {
     this.spawnBackend = options.spawnBackend ?? ((port, directory) => this.defaultSpawn(port, directory));
   }
 
+  /** Resolve the backend generation once (shared by every async entry point). */
+  private async getKind(): Promise<BackendKind> {
+    if (this.resolvedKind === null) this.resolvedKind = await this.kindPromise;
+    return this.resolvedKind;
+  }
+
   /** Start a headless `opencode serve` for a directory (auth differs by generation). */
   private defaultSpawn(port: number, directory: string): SpawnedBackend {
+    const kind = this.resolvedKind;
+    if (kind === null) throw new Error("supervisor: backend generation was not resolved before spawning");
     // Redirect server output to a log file.
     const logDir = path.join(this.config.stateDir, "logs");
     let logFd: number | undefined;
@@ -191,7 +211,7 @@ export class BackendSupervisor {
     const stdio: "ignore" | Array<"ignore" | number> = logFd !== undefined ? ["ignore", logFd, logFd] : "ignore";
     // v2 servers use an OAT-chosen password; v1 servers reuse OPENCODE_SERVER_PASSWORD if set.
     const env =
-      this.kind === "v2"
+      kind === "v2"
         ? { ...process.env, OPENCODE_SERVER_PASSWORD: this.config.v2Password }
         : this.config.v1Password
           ? { ...process.env, OPENCODE_SERVER_PASSWORD: this.config.v1Password }
@@ -236,7 +256,7 @@ export class BackendSupervisor {
    */
   async ensure(directory: string, sessionId?: string): Promise<Backend | null> {
     // v2's shared service already covers every project; never spawn per-project.
-    if (this.kind === "v2") {
+    if ((await this.getKind()) === "v2") {
       return this.registry.list().find((backend) => backend.shared && backend.healthy) ?? null;
     }
     const normalized = normalizeDir(directory);
@@ -269,7 +289,7 @@ export class BackendSupervisor {
     }
     // Preferred: a visible terminal the user can work in. v2 uses hidden
     // `opencode serve` backends (the user runs the TUI with `oat opencode`).
-    if (this.useTerminal && this.kind !== "v2") {
+    if (this.useTerminal && (await this.getKind()) !== "v2") {
       const prior = this.launched.get(normalized);
       if (prior) {
         // Adopt the launched instance's server if it is still running.
@@ -340,7 +360,7 @@ export class BackendSupervisor {
    */
   async ensureAnchor(): Promise<Backend | null> {
     // v2's shared service already answers reads for all locations; no anchor process.
-    if (this.kind === "v2") {
+    if ((await this.getKind()) === "v2") {
       return this.registry.list().find((backend) => backend.shared && backend.healthy) ?? null;
     }
     // Reuse the anchor if it is still registered and healthy.
@@ -416,6 +436,7 @@ export class BackendSupervisor {
 
   /** Spawn a server, wait for health, and register it. */
   private async spawnAndWait(directory: string, anchor = false): Promise<Backend | null> {
+    const kind = await this.getKind();
     let port: number;
     try {
       port = await this.findPort();
@@ -450,8 +471,8 @@ export class BackendSupervisor {
       healthy: true,
       lastSeen: this.now(),
       anchor,
-      kind: this.kind,
-      ...(this.kind === "v2" ? { password: this.config.v2Password } : {}),
+      kind,
+      ...(kind === "v2" ? { password: this.config.v2Password } : {}),
     };
     this.registry.addManaged(backend);
     this.spawned.set(port, child);
