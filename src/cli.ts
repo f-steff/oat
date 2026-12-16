@@ -10,26 +10,19 @@ import { callControl, fetchIdentity } from "./control.js";
 import { discoverBackends, makeHttpProbe, probeV2Endpoint } from "./discovery/discover.js";
 import { listListeners } from "./discovery/ports.js";
 import { readV2Service } from "./discovery/service.js";
-import { expandTokens, resolveExecutable, resolveOpencodeExecutable } from "./launcher.js";
-import { resolveGeneration } from "./generation.js";
-import { log, logFilePath, setLogFile } from "./logger.js";
+import { expandTokens, resolveExecutable, resolveOpencodeExecutableAsync } from "./launcher.js";
+import { resolveGenerationAsync } from "./generation.js";
+import { log, logFilePath, readLogTail, setLogFile } from "./logger.js";
 import { installOpencode, restartOpencode, updateOpencode } from "./opencode-lifecycle.js";
 import { Registry } from "./registry.js";
 import { createMuxServer, OAT_VERSION, type ControlHandlers } from "./server.js";
 import { clearState, clearStateIfOwned, isProcessAlive, readState, writeState, type OatState } from "./state.js";
 import { BackendSupervisor } from "./supervisor.js";
 import { registerTui, unregisterTui } from "./tuis.js";
-import type { Backend, OatConfig } from "./types.js";
+import type { Backend, BackendKind, OatConfig } from "./types.js";
 
-/** Read the tail of the daemon log file, when present, for error reporting. */
-async function logTail(logFile: string, lines = 25): Promise<string> {
-  try {
-    const content = await fs.promises.readFile(logFile, "utf8");
-    return content.trimEnd().split(/\r?\n/).slice(-lines).join("\n");
-  } catch {
-    return "";
-  }
-}
+/** How long the CLI waits for a freshly spawned daemon to listen and write its state. */
+const DAEMON_START_TIMEOUT_MS = 30_000;
 
 /** Build the loopback base URL for a host/port pair. */
 function baseUrl(host: string, port: number): string {
@@ -85,23 +78,44 @@ async function ensureDaemon(config: OatConfig): Promise<OatState> {
   });
   child.unref();
 
-  // Wait (bounded) for the daemon's identity endpoint to answer.
-  const deadline = Date.now() + 10_000;
+  // Stop waiting early if the daemon process exits (e.g. port conflict).
+  let exited = false;
+  let exitDetail = "";
+  child.once("exit", (code, signal) => {
+    exited = true;
+    exitDetail = signal ? `signal ${signal}` : `code ${code}`;
+  });
+  child.once("error", (error) => {
+    exited = true;
+    exitDetail = error.message;
+  });
+
+  // Wait (bounded) until the daemon both answers and has written its state.
+  const ready = async (): Promise<OatState | null> => {
+    const identity = await fetchIdentity(baseUrl(config.host, config.port));
+    if (!identity?.oat) return null;
+    return readState(config.stateDir);
+  };
+  const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (await fetchIdentity(baseUrl(config.host, config.port))) break;
+    if (exited) break;
+    const state = await ready();
+    if (state) return state;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  const state = await readState(config.stateDir);
-  const identity = await fetchIdentity(baseUrl(config.host, config.port));
-  // On failure, surface the daemon log so the cause is visible.
-  if (!state || !identity) {
-    const tail = await logTail(config.logFile);
-    throw new Error(
-      `oat failed to start on ${config.host}:${config.port}.` +
-        (tail ? `\nDaemon log (${config.logFile}):\n${tail}` : `\nNo daemon log at ${config.logFile}`),
-    );
+  if (!exited) {
+    const state = await ready();
+    if (state) return state;
   }
-  return state;
+  // On failure, surface only the tail of the daemon log so the cause is visible.
+  const tail = await readLogTail(config.logFile);
+  const reason = exited
+    ? `oat failed to start on ${config.host}:${config.port}${exitDetail ? ` (daemon exited with ${exitDetail})` : ""}.`
+    : `oat failed to become ready on ${config.host}:${config.port} within ${DAEMON_START_TIMEOUT_MS / 1000}s` +
+      (child.pid !== undefined ? ` (daemon pid ${child.pid} still running).` : ".");
+  throw new Error(
+    reason + (tail ? `\nDaemon log (${config.logFile}):\n${tail}` : `\nNo daemon log at ${config.logFile}`),
+  );
 }
 
 /** Render an aligned plain-text table. */
@@ -264,8 +278,8 @@ async function runOpencode(config: OatConfig, opencodeArgs: string[]): Promise<n
   // Ensure the daemon is up so it can discover and route this instance.
   await ensureDaemon(config);
   const directory = process.cwd();
-  const { command, shell } = resolveOpencodeExecutable(config.opencodeBin);
-  const generation = resolveGeneration(config.backendVersion, command);
+  const { command, shell } = await resolveOpencodeExecutableAsync(config.opencodeBin);
+  const generation = await resolveGenerationAsync(config.backendVersion, command);
 
   if (generation === "v2") {
     // v2's default mode uses the one shared background service, whose url + password
@@ -413,7 +427,18 @@ async function runDaemon(config: OatConfig): Promise<void> {
   // Probe v1 (`/global/health`) then v2 (`/api/info`, Basic) with the known password.
   const probe = makeHttpProbe(config.probeTimeoutMs, { v2Password: config.v2Password, v1Password: config.v1Password });
   // Which opencode generation OAT will start for projects ("auto" detects the binary).
-  const generation = resolveGeneration(config.backendVersion, resolveOpencodeExecutable(config.opencodeBin).command);
+  // Resolve it asynchronously so a slow `opencode --version` never delays listening;
+  // the supervisor shares this one detection promise instead of asking again.
+  const generationPromise: Promise<BackendKind> =
+    config.backendVersion !== "auto"
+      ? Promise.resolve(config.backendVersion)
+      : resolveOpencodeExecutableAsync(config.opencodeBin)
+          .then(({ command }) => resolveGenerationAsync("auto", command))
+          .catch((): BackendKind => "v1");
+  let generation: BackendKind | "auto" = config.backendVersion;
+  void generationPromise.then((kind) => {
+    generation = kind;
+  });
   const state: OatState = {
     pid: process.pid,
     pidStartMarker: null,
@@ -473,6 +498,7 @@ async function runDaemon(config: OatConfig): Promise<void> {
   const supervisor = new BackendSupervisor({
     config,
     registry,
+    kind: generationPromise,
     launchTerminal: config.launchTerminal,
     refresh: () => scan(),
   });

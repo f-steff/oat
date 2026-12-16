@@ -58,6 +58,34 @@ function emit(level: LogLevel, args: unknown[]): void {
   }
 }
 
+/** Default read window for log tails: enough for hundreds of lines without loading the whole file. */
+const LOG_TAIL_BYTES = 64 * 1024;
+
+/** Read at most the last `lines` lines by reading only the tail of the file. */
+export async function readLogTail(logFile: string, lines = 25, maxBytes = LOG_TAIL_BYTES): Promise<string> {
+  if (lines <= 0) return "";
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(logFile, "r");
+    const { size } = await handle.stat();
+    const length = Math.min(size, Math.max(0, maxBytes));
+    if (length <= 0) return "";
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    let text = buffer.subarray(0, bytesRead).toString("utf8");
+    // When the window starts mid-file, drop the potentially partial first line.
+    if (size > length) {
+      const newline = text.indexOf("\n");
+      text = newline === -1 ? "" : text.slice(newline + 1);
+    }
+    return text.trimEnd().split(/\r?\n/).slice(-lines).join("\n");
+  } catch {
+    return "";
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /** Tiny leveled logger shared by every module. */
 export const log = {
   /** Change the active level at runtime (e.g. from the control API). */
