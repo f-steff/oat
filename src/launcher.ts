@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -21,7 +21,7 @@ export function resolveExecutable(name: string, candidates: string[] = []): { co
     if (candidate && fs.existsSync(candidate)) return { command: candidate, shell: false };
   }
   try {
-    const found = execFileSync("where", [name], { encoding: "utf8", timeout: 5_000 })
+    const found = execFileSync("where", [name], { encoding: "utf8", timeout: 5_000, windowsHide: true })
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
@@ -33,6 +33,18 @@ export function resolveExecutable(name: string, candidates: string[] = []): { co
   return { command: name, shell: true };
 }
 
+/** Known install locations for the real opencode binary on Windows. */
+function opencodeExecutableCandidates(): string[] {
+  // Prefer the real .exe shipped with the npm package (no console window).
+  // `@opencode/cli` (v2) is preferred over `opencode-ai` (v1) so the active
+  // single-generation install wins even during a transition where both remain.
+  return [
+    process.env.APPDATA ? path.join(process.env.APPDATA, "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe") : "",
+    process.env.APPDATA ? path.join(process.env.APPDATA, "npm", "node_modules", "opencode-ai", "bin", "opencode.exe") : "",
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "opencode", "bin", "opencode.exe") : "",
+  ];
+}
+
 /**
  * Resolve the opencode executable, preferring a real binary over a shell shim.
  * A shell (`.cmd`) spawns a visible console on Windows, so it is a last resort.
@@ -41,17 +53,12 @@ export function resolveOpencodeExecutable(bin: string): { command: string; shell
   // An explicit path is used verbatim, without a shell.
   if (bin.includes("/") || bin.includes("\\")) return { command: bin, shell: false };
   if (process.platform !== "win32") return { command: bin, shell: false };
-  // Prefer the real .exe shipped with the npm package (no console window).
-  const candidates = [
-    process.env.APPDATA ? path.join(process.env.APPDATA, "npm", "node_modules", "opencode-ai", "bin", "opencode.exe") : "",
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "opencode", "bin", "opencode.exe") : "",
-  ];
-  for (const candidate of candidates) {
+  for (const candidate of opencodeExecutableCandidates()) {
     if (candidate && fs.existsSync(candidate)) return { command: candidate, shell: false };
   }
   // Resolve via PATH, accepting a real .exe when one is found.
   try {
-    const found = execFileSync("where", ["opencode"], { encoding: "utf8", timeout: 5_000 })
+    const found = execFileSync("where", ["opencode"], { encoding: "utf8", timeout: 5_000, windowsHide: true })
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
@@ -60,6 +67,30 @@ export function resolveOpencodeExecutable(bin: string): { command: string; shell
   } catch {
     // Ignore and fall through to the shim.
   }
+  // Last resort: the bare name (no shell, so no console window can flash).
+  return { command: bin, shell: false };
+}
+
+/** Async variant of {@link resolveOpencodeExecutable} for daemon startup. */
+export async function resolveOpencodeExecutableAsync(bin: string): Promise<{ command: string; shell: boolean }> {
+  // An explicit path is used verbatim, without a shell.
+  if (bin.includes("/") || bin.includes("\\")) return { command: bin, shell: false };
+  if (process.platform !== "win32") return { command: bin, shell: false };
+  for (const candidate of opencodeExecutableCandidates()) {
+    if (candidate && fs.existsSync(candidate)) return { command: candidate, shell: false };
+  }
+  // Resolve via PATH without blocking, accepting a real .exe when one is found.
+  const found = await new Promise<string[]>((resolve) => {
+    try {
+      execFile("where", ["opencode"], { encoding: "utf8", timeout: 5_000, windowsHide: true }, (error, stdout) => {
+        resolve(error ? [] : stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+      });
+    } catch {
+      resolve([]);
+    }
+  });
+  const exe = found.find((line) => line.toLowerCase().endsWith(".exe"));
+  if (exe) return { command: exe, shell: false };
   // Last resort: the bare name (no shell, so no console window can flash).
   return { command: bin, shell: false };
 }
@@ -73,7 +104,7 @@ export function killProcess(pid: number): void {
     // Already gone.
   }
   try {
-    execFileSync("taskkill", ["/PID", String(pid), "/F"], { stdio: "ignore", timeout: 8_000 });
+    execFileSync("taskkill", ["/PID", String(pid), "/F"], { stdio: "ignore", timeout: 8_000, windowsHide: true });
   } catch {
     // taskkill is Windows-only or the process already exited.
   }
