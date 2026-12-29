@@ -10,24 +10,19 @@ import { callControl, fetchIdentity } from "./control.js";
 import { discoverBackends, makeHttpProbe, probeV2Endpoint } from "./discovery/discover.js";
 import { listListeners } from "./discovery/ports.js";
 import { readV2Service } from "./discovery/service.js";
-import { expandTokens, resolveExecutable, resolveOpencodeExecutable } from "./launcher.js";
-import { resolveGeneration } from "./generation.js";
-import { log, logFilePath, setLogFile } from "./logger.js";
+import { expandTokens, resolveExecutable, resolveOpencodeExecutableAsync } from "./launcher.js";
+import { resolveGenerationAsync } from "./generation.js";
+import { log, logFilePath, readLogTail, setLogFile } from "./logger.js";
+import { installOpencode, restartOpencode, updateOpencode } from "./opencode-lifecycle.js";
 import { Registry } from "./registry.js";
 import { createMuxServer, OAT_VERSION, type ControlHandlers } from "./server.js";
 import { clearState, clearStateIfOwned, isProcessAlive, readState, writeState, type OatState } from "./state.js";
 import { BackendSupervisor } from "./supervisor.js";
-import type { Backend, OatConfig } from "./types.js";
+import { registerTui, unregisterTui } from "./tuis.js";
+import type { Backend, BackendKind, OatConfig } from "./types.js";
 
-/** Read the tail of the daemon log file, when present, for error reporting. */
-async function logTail(logFile: string, lines = 25): Promise<string> {
-  try {
-    const content = await fs.promises.readFile(logFile, "utf8");
-    return content.trimEnd().split(/\r?\n/).slice(-lines).join("\n");
-  } catch {
-    return "";
-  }
-}
+/** How long the CLI waits for a freshly spawned daemon to listen and write its state. */
+const DAEMON_START_TIMEOUT_MS = 30_000;
 
 /** Build the loopback base URL for a host/port pair. */
 function baseUrl(host: string, port: number): string {
@@ -83,23 +78,44 @@ async function ensureDaemon(config: OatConfig): Promise<OatState> {
   });
   child.unref();
 
-  // Wait (bounded) for the daemon's identity endpoint to answer.
-  const deadline = Date.now() + 10_000;
+  // Stop waiting early if the daemon process exits (e.g. port conflict).
+  let exited = false;
+  let exitDetail = "";
+  child.once("exit", (code, signal) => {
+    exited = true;
+    exitDetail = signal ? `signal ${signal}` : `code ${code}`;
+  });
+  child.once("error", (error) => {
+    exited = true;
+    exitDetail = error.message;
+  });
+
+  // Wait (bounded) until the daemon both answers and has written its state.
+  const ready = async (): Promise<OatState | null> => {
+    const identity = await fetchIdentity(baseUrl(config.host, config.port));
+    if (!identity?.oat) return null;
+    return readState(config.stateDir);
+  };
+  const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (await fetchIdentity(baseUrl(config.host, config.port))) break;
+    if (exited) break;
+    const state = await ready();
+    if (state) return state;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  const state = await readState(config.stateDir);
-  const identity = await fetchIdentity(baseUrl(config.host, config.port));
-  // On failure, surface the daemon log so the cause is visible.
-  if (!state || !identity) {
-    const tail = await logTail(config.logFile);
-    throw new Error(
-      `oat failed to start on ${config.host}:${config.port}.` +
-        (tail ? `\nDaemon log (${config.logFile}):\n${tail}` : `\nNo daemon log at ${config.logFile}`),
-    );
+  if (!exited) {
+    const state = await ready();
+    if (state) return state;
   }
-  return state;
+  // On failure, surface only the tail of the daemon log so the cause is visible.
+  const tail = await readLogTail(config.logFile);
+  const reason = exited
+    ? `oat failed to start on ${config.host}:${config.port}${exitDetail ? ` (daemon exited with ${exitDetail})` : ""}.`
+    : `oat failed to become ready on ${config.host}:${config.port} within ${DAEMON_START_TIMEOUT_MS / 1000}s` +
+      (child.pid !== undefined ? ` (daemon pid ${child.pid} still running).` : ".");
+  throw new Error(
+    reason + (tail ? `\nDaemon log (${config.logFile}):\n${tail}` : `\nNo daemon log at ${config.logFile}`),
+  );
 }
 
 /** Render an aligned plain-text table. */
@@ -262,15 +278,25 @@ async function runOpencode(config: OatConfig, opencodeArgs: string[]): Promise<n
   // Ensure the daemon is up so it can discover and route this instance.
   await ensureDaemon(config);
   const directory = process.cwd();
-  const { command, shell } = resolveOpencodeExecutable(config.opencodeBin);
-  const generation = resolveGeneration(config.backendVersion, command);
+  const { command, shell } = await resolveOpencodeExecutableAsync(config.opencodeBin);
+  const generation = await resolveGenerationAsync(config.backendVersion, command);
 
   if (generation === "v2") {
     // v2's default mode uses the one shared background service, whose url + password
     // are registered in service.json and discovered by OAT. (A private `--standalone`
     // server uses a random password OAT cannot learn; pass it explicitly for that.)
     console.log(`oat: starting opencode v2 in this terminal (${directory})`);
-    return spawnForeground(command, opencodeArgs, { cwd: directory, shell, label: "opencode v2" });
+    return spawnForeground(command, opencodeArgs, {
+      cwd: directory,
+      shell,
+      label: "opencode v2",
+      onSpawn: (pid) => {
+        if (pid) registerTui(config.stateDir, { pid, cwd: directory, args: opencodeArgs, startedAt: Date.now() });
+      },
+      onExit: (pid) => {
+        if (pid) unregisterTui(config.stateDir, pid);
+      },
+    });
   }
 
   // v1: an embedded server only appears with a network flag, so inject a free
@@ -291,14 +317,31 @@ async function runOpencode(config: OatConfig, opencodeArgs: string[]): Promise<n
     if (needsPort) console.log(`oat: opencode will listen on http://${config.host}:${hostPort} (so the bridge can attach)`);
   }
   console.log(`oat: starting opencode v1 in this terminal (${directory})`);
-  return spawnForeground(command, args, { cwd: directory, shell, label: "opencode" });
+  return spawnForeground(command, args, {
+    cwd: directory,
+    shell,
+    label: "opencode",
+    onSpawn: (pid) => {
+      if (pid) registerTui(config.stateDir, { pid, cwd: directory, args, startedAt: Date.now() });
+    },
+    onExit: (pid) => {
+      if (pid) unregisterTui(config.stateDir, pid);
+    },
+  });
 }
 
 /** Spawn a tool in the current terminal (inherited stdio) and resolve with its exit code. */
 function spawnForeground(
   command: string,
   args: string[],
-  opts: { cwd?: string; shell: boolean; env?: NodeJS.ProcessEnv; label: string },
+  opts: {
+    cwd?: string;
+    shell: boolean;
+    env?: NodeJS.ProcessEnv;
+    label: string;
+    onSpawn?: (pid: number | undefined) => void;
+    onExit?: (pid: number | undefined) => void;
+  },
 ): Promise<number> {
   const child = spawn(command, args, {
     cwd: opts.cwd,
@@ -307,9 +350,14 @@ function spawnForeground(
     windowsHide: false,
     ...(opts.env ? { env: opts.env } : {}),
   });
+  opts.onSpawn?.(child.pid);
   return new Promise<number>((resolve) => {
-    child.on("exit", (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+    child.on("exit", (code, signal) => {
+      opts.onExit?.(child.pid);
+      resolve(code ?? (signal ? 1 : 0));
+    });
     child.on("error", (error) => {
+      opts.onExit?.(child.pid);
       console.error(`oat: failed to start ${opts.label}: ${error.message}`);
       resolve(1);
     });
@@ -379,7 +427,18 @@ async function runDaemon(config: OatConfig): Promise<void> {
   // Probe v1 (`/global/health`) then v2 (`/api/info`, Basic) with the known password.
   const probe = makeHttpProbe(config.probeTimeoutMs, { v2Password: config.v2Password, v1Password: config.v1Password });
   // Which opencode generation OAT will start for projects ("auto" detects the binary).
-  const generation = resolveGeneration(config.backendVersion, resolveOpencodeExecutable(config.opencodeBin).command);
+  // Resolve it asynchronously so a slow `opencode --version` never delays listening;
+  // the supervisor shares this one detection promise instead of asking again.
+  const generationPromise: Promise<BackendKind> =
+    config.backendVersion !== "auto"
+      ? Promise.resolve(config.backendVersion)
+      : resolveOpencodeExecutableAsync(config.opencodeBin)
+          .then(({ command }) => resolveGenerationAsync("auto", command))
+          .catch((): BackendKind => "v1");
+  let generation: BackendKind | "auto" = config.backendVersion;
+  void generationPromise.then((kind) => {
+    generation = kind;
+  });
   const state: OatState = {
     pid: process.pid,
     pidStartMarker: null,
@@ -439,6 +498,7 @@ async function runDaemon(config: OatConfig): Promise<void> {
   const supervisor = new BackendSupervisor({
     config,
     registry,
+    kind: generationPromise,
     launchTerminal: config.launchTerminal,
     refresh: () => scan(),
   });
@@ -533,6 +593,9 @@ const USAGE = ((): string => {
     ["oat reload [-json]", "re-scan for opencode backends now"],
     ["oat stop [-json]", "stop the daemon and its hidden servers (your terminals are left alone)"],
     ["oat opencode [args...]", "run the installed opencode here (v1 or v2, auto-detected); args pass through"],
+    ["oat install opencode [...]", "install opencode v2 (auto-detected method)"],
+    ["oat update opencode [...]", "wait for idle, update opencode, then relaunch the closed TUIs"],
+    ["oat restart opencode [...]", "restart the shared opencode service and relaunch the closed TUIs"],
     ["oat sesori-bridge [args...]", "run the Sesori bridge here, pointed at OAT; args pass through"],
     ["oat serve", "run the daemon in the foreground (internal)"],
     ["oat version", "print the OAT version (also -v, --version)"],
@@ -550,11 +613,25 @@ const USAGE = ((): string => {
     "Usage:",
     ...usage,
     "",
+    "opencode lifecycle (`oat install|update|restart opencode`):",
+    "  --check               show what would happen; make no changes",
+    "  --list                list stable @opencode/cli versions (installed/latest marked)",
+    "  --method <m>          auto | npm | brew-core | brew-tap | curl",
+    "  --version <v>         latest or an exact version, e.g. 2.2.6",
+    "  --timeout <s>         bound the idle wait (0 = forever)",
+    "  --force-interrupt     abort active turns (the current turn is lost)",
+    "  --no-relaunch         do not reopen TUIs after the update",
+    "  --force-close-tuis    force-kill a TUI that will not close (mouse-mode risk)",
+    "  --force               install: replace an existing install",
+    "  --backup-db           copy opencode.db before updating",
+    "  --yes                 do not ask for confirmation",
+    "",
     "Options (before the command, e.g. `oat --port 5000 list`):",
     "  -json, --json         print data/admin commands as JSON instead of a table",
     "  --port <n>            port OAT listens on (default OPENCODE_PORT/OAT_PORT or 4096)",
     "  --log-file <path>     daemon log file (default <state>/oat.log)",
-    "  -h, --help            show this help          -v, --version   print version",
+    "  -h, --help            show this help",
+    "  -v, --version         print version",
     "",
     "Environment:",
     "  OPENCODE_PORT / OAT_PORT   port OAT listens on and the bridge targets (default 4096)",
@@ -583,25 +660,37 @@ const USAGE = ((): string => {
 /** Parse the command line and dispatch to the right operation. */
 async function main(): Promise<number> {
   const raw = process.argv.slice(2);
+  // `oat [opts] <install|update|restart> opencode [...]` is handled before the
+  // pass-through tool split (`oat opencode ...` / `oat sesori-bridge ...`).
+  const lifecycleIndex = raw.findIndex(
+    (arg, index) => (arg === "install" || arg === "update" || arg === "restart") && raw[index + 1] === "opencode",
+  );
+  const lifecycleCommand = lifecycleIndex >= 0 ? (raw[lifecycleIndex] ?? null) : null;
   // `oat [oat-opts] <tool> [args...]` splits at the first tool token; the rest
   // passes through to that tool. First match in the line wins.
   const TOOLS = ["sesori-bridge", "opencode"];
   let tool: string | null = null;
   let splitIndex = -1;
-  for (const candidate of TOOLS) {
-    const index = raw.indexOf(candidate);
-    if (index !== -1 && (splitIndex === -1 || index < splitIndex)) {
-      tool = candidate;
-      splitIndex = index;
+  if (!lifecycleCommand) {
+    for (const candidate of TOOLS) {
+      const index = raw.indexOf(candidate);
+      if (index !== -1 && (splitIndex === -1 || index < splitIndex)) {
+        tool = candidate;
+        splitIndex = index;
+      }
     }
   }
-  const oatArgs = tool ? raw.slice(0, splitIndex) : raw;
-  const toolArgs = tool ? raw.slice(splitIndex + 1) : [];
+  const oatArgs = lifecycleCommand ? raw : tool ? raw.slice(0, splitIndex) : raw;
+  const toolArgs = lifecycleCommand
+    ? raw.slice(lifecycleIndex + 2)
+    : tool
+      ? raw.slice(splitIndex + 1)
+      : [];
   // The command is the tool name, a recognized flag-only command, or the first
   // non-flag OAT argument (a lone `-json` etc. is a flag, not a command).
   const first = oatArgs[0] ?? "";
   const FLAG_COMMANDS = new Set(["-v", "--version", "-h", "--help"]);
-  const command = tool ?? (FLAG_COMMANDS.has(first) ? first : first && !first.startsWith("-") ? first : "");
+  const command = lifecycleCommand ?? tool ?? (FLAG_COMMANDS.has(first) ? first : first && !first.startsWith("-") ? first : "");
   // `-json` (or `--json`) switches data commands from tables to JSON.
   const json = oatArgs.includes("-json") || oatArgs.includes("--json");
   // Read a `--flag value` or `--flag=value` option from the OAT arguments.
@@ -647,6 +736,13 @@ async function main(): Promise<number> {
       return simpleCommand(config, "/reload", "reloaded", json);
     case "stop":
       return stopCommand(config, json);
+    // opencode lifecycle (install / update / restart).
+    case "install":
+      return installOpencode(config, toolArgs);
+    case "update":
+      return updateOpencode(config, toolArgs);
+    case "restart":
+      return restartOpencode(config, toolArgs);
     // Simple informational commands.
     case "version":
     case "--version":
