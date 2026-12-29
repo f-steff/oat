@@ -1,6 +1,6 @@
 # OAT — Design
 
-OAT (OpenCode Address Translation) is a local multiplexer that lets **one** Sesori Bridge connection
+OAT (OpenCode Aggregation Translator, inspired by NAT) is a local multiplexer that lets **one** Sesori Bridge connection
 drive **many** independent opencode instances. It presents a single opencode-shaped HTTP + SSE endpoint
 on a fixed port and routes each request to the right instance, so each opencode process keeps its own
 MCP/config and lifecycle.

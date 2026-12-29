@@ -605,8 +605,9 @@ const USAGE = ((): string => {
   const width = Math.max(...rows.map(([command]) => command.length));
   const usage = rows.map(([command, description]) => `  ${command.padEnd(width)}  ${description}`);
   return [
-    "oat - OpenCode Address Translation",
+    "oat - OpenCode Aggregation Translator",
     "",
+    "Inspired by NAT: one stable address for all your opencode instances.",
     "A local multiplexer that presents a single opencode-shaped endpoint. The Sesori bridge",
     "connects to OAT, and OAT routes to your opencode instances (v1 or v2, auto-detected).",
     "",
