@@ -1,18 +1,24 @@
-# OAT — OpenCode Address Translation ("The Gathering")
+# OAT — OpenCode Aggregation Translator
 
 > **Work in progress.** This is an early, actively-developed tool; interfaces and behaviour may change.
 >
 > This project would not be possible without the assistance of DeepSeek, Codex, Claude, opencode, and
-> Sesori. It is developed and tested to a high degree with AI tools, but is hand-coded, orchestrated
-> and reviewed by Flemming Steffensen (f-steff). © 2026 f-steff.
+> Sesori. It is developed and tested to a high degree with AI tools, and is administered, partially
+> coded, and reviewed by fsteff.
 >
 > **Tested primarily on Windows 11.** Linux and macOS are supported and covered by CI (build/test/lint)
 > and by discovery probes, but live end-to-end use has mostly been on Windows.
 
-A local multiplexer that presents a single opencode-shaped HTTP+SSE endpoint, so one **Sesori Bridge**
-connection drives **all your independent opencode instances** at once — without merging them into a
-shared server (no MCP bleed, independent lifecycles). `sesori-bridge` attaches to one fixed port; OAT
-routes each request to the right instance.
+**Primary goal:** keep shells and opencode sessions running locally on your computer while accessing them
+remotely through **[Sesori](https://github.com/sesori-ai/sesori_apps_monorepo)** — its desktop/mobile apps
+and `sesori-bridge`.
+
+To make that work, OAT is a local multiplexer that presents a single opencode-shaped HTTP+SSE endpoint, so
+one **Sesori Bridge** connection drives **all your independent opencode instances** at once — without
+merging them into a shared server (no MCP bleed, independent lifecycles). `sesori-bridge` attaches to one
+fixed port; OAT routes each request to the right instance.
+
+Inspired by NAT (Network Address Translation), OAT gives many independent backends one stable address.
 
 - Install guide: [`INSTALL.md`](INSTALL.md)
 - Troubleshooting FAQ: [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md)
@@ -27,7 +33,7 @@ routes each request to the right instance.
 - **Node.js ≥ 20** and npm
 - **opencode** on `PATH` — v1 (`opencode-ai`) or v2 (`@opencode/cli`). OAT **auto-detects** the installed
   generation (force it with `OAT_BACKEND_VERSION=v1|v2`, or point `OPENCODE_BIN` at another binary)
-- **sesori-bridge** for the phone connection
+- **sesori-bridge** (from the [Sesori project](https://github.com/sesori-ai/sesori_apps_monorepo)) for remote access
 - **git** to obtain the source
 
 No compiler or native build tools are needed — the only dependencies are dev-time (TypeScript, ESLint).
